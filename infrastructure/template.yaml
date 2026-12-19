@@ -1,0 +1,152 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >
+  GridSense AI (hackathon) - DynamoDB tables, S3 bucket, SNS topic, and an
+  IoT Core rule that forwards simulated sensor readings to the backend via Lambda.
+  Demonstration stack: no authentication on the backend ingest URL, so delete the
+  stack when the event is over.
+
+Parameters:
+  BackendUrl:
+    Type: String
+    Description: Public URL of the GridSense backend, e.g. http://ec2-1-2-3-4.compute-1.amazonaws.com:8000
+  IngestApiKey:
+    Type: String
+    NoEcho: true
+    Default: ""
+    Description: Same value as the backend's INGEST_API_KEY (optional but recommended)
+  AlertEmail:
+    Type: String
+    Default: ""
+    Description: Email address for critical-alert notifications (optional, you must confirm the subscription)
+
+Conditions:
+  HasEmail: !Not [!Equals [!Ref AlertEmail, ""]]
+
+Resources:
+  ReadingsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: gridsense-readings
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - {AttributeName: device_id, AttributeType: S}
+        - {AttributeName: ts, AttributeType: S}
+      KeySchema:
+        - {AttributeName: device_id, KeyType: HASH}
+        - {AttributeName: ts, KeyType: RANGE}
+      TimeToLiveSpecification: {AttributeName: expires_at, Enabled: true}
+
+  DevicesTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: gridsense-devices
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - {AttributeName: device_id, AttributeType: S}
+      KeySchema:
+        - {AttributeName: device_id, KeyType: HASH}
+
+  AlertsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: gridsense-alerts
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - {AttributeName: alert_id, AttributeType: S}
+      KeySchema:
+        - {AttributeName: alert_id, KeyType: HASH}
+
+  DataBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub gridsense-data-${AWS::AccountId}-${AWS::Region}
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+
+  AlertTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: gridsense-alerts
+
+  AlertSubscription:
+    Type: AWS::SNS::Subscription
+    Condition: HasEmail
+    Properties:
+      TopicArn: !Ref AlertTopic
+      Protocol: email
+      Endpoint: !Ref AlertEmail
+
+  ForwarderRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: {Service: lambda.amazonaws.com}
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+
+  ForwarderFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: gridsense-ingest-forwarder
+      Runtime: python3.12
+      Handler: index.handler
+      Timeout: 10
+      Role: !GetAtt ForwarderRole.Arn
+      Environment:
+        Variables:
+          BACKEND_URL: !Ref BackendUrl
+          API_KEY: !Ref IngestApiKey
+      Code:
+        ZipFile: |
+          """AWS Lambda: forwards an IoT Core message to the GridSense backend.
+
+          IoT Rule (SELECT * FROM 'gridsense/readings') -> this Lambda -> POST /api/sensors/ingest
+          Uses only the standard library, so no packaging is needed.
+          Environment variables: BACKEND_URL = http://<backend-host>[:port], API_KEY = value of the
+          backend's INGEST_API_KEY (optional)
+          """
+          import json
+          import os
+          import urllib.request
+
+
+          def handler(event, context):
+              url = os.environ["BACKEND_URL"].rstrip("/") + "/api/sensors/ingest"
+              headers = {"Content-Type": "application/json"}
+              if os.environ.get("API_KEY"):
+                  headers["X-API-Key"] = os.environ["API_KEY"]
+              req = urllib.request.Request(url, data=json.dumps(event).encode(), headers=headers, method="POST")
+              with urllib.request.urlopen(req, timeout=8) as resp:
+                  return {"status": resp.status}
+
+  IotRule:
+    Type: AWS::IoT::TopicRule
+    Properties:
+      RuleName: gridsense_forward_readings
+      TopicRulePayload:
+        Sql: "SELECT * FROM 'gridsense/readings'"
+        AwsIotSqlVersion: "2016-03-23"
+        RuleDisabled: false
+        Actions:
+          - Lambda:
+              FunctionArn: !GetAtt ForwarderFunction.Arn
+
+  IotInvokePermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref ForwarderFunction
+      Action: lambda:InvokeFunction
+      Principal: iot.amazonaws.com
+      SourceArn: !GetAtt IotRule.Arn
+
+Outputs:
+  BucketName: {Value: !Ref DataBucket}
+  SnsTopicArn: {Value: !Ref AlertTopic}
+  ReadingsTable: {Value: !Ref ReadingsTable}

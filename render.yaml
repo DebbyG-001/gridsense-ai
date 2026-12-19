@@ -1,0 +1,18 @@
+# Render Blueprint: New + -> Blueprint -> pick your GitHub repo. Uses the root Dockerfile (API + dashboard).
+services:
+  - type: web
+    name: gridsense-ai
+    runtime: docker
+    plan: free            # free instances sleep when idle and lose data on redeploy (history is regenerated)
+    healthCheckPath: /api/health
+    envVars:
+      - key: SEED_ON_STARTUP
+        value: "true"
+      - key: AUTOSTART_SIMULATOR
+        value: "true"
+      - key: INGEST_API_KEY      # optional: only devices that know this key can post readings
+        generateValue: true
+      - key: GEMINI_API_KEY      # paste your key in the Render dashboard (Environment); never commit it
+        sync: false
+      - key: GEMINI_MODEL
+        value: gemini-flash-latest
