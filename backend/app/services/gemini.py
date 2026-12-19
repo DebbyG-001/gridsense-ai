@@ -22,7 +22,7 @@ from app.services.thresholds import DISCLAIMER, get_thresholds
 
 log = logging.getLogger("gridsense.gemini")
 ENDPOINT = "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
-FALLBACK_MODELS = ["gemini-2.5-flash"]
+FALLBACK_MODELS = ["gemini-2.5-flash", "gemini-2.5-flash-lite"]
 MAX_CALLS_PER_MIN = 20
 _calls: dict[int, list[float]] = {}
 
@@ -93,7 +93,7 @@ def generate(contents: list[dict], system: str = SYSTEM_PROMPT) -> str:
         except Exception:
             last = r.text[:300]
         log.warning("Gemini %s -> HTTP %s", model, r.status_code)
-        if r.status_code == 404:           # model name not available: try the fallback
+        if r.status_code in (404, 500, 503):   # model unavailable or overloaded: try the fallback
             continue
         if r.status_code in (400, 403) and "API key" in last:
             raise HTTPException(502, "Gemini rejected the API key. Check GEMINI_API_KEY.")
